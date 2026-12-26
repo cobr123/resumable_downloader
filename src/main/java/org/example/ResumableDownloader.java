@@ -12,10 +12,17 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class ResumableDownloader {
 
-    public static void downloadWithResume(URI uri, Path destination, int maxRetries)
+    public static void downloadWithResume(URI uri, Path destination, int maxRetries, Duration readStallTimeout)
             throws IOException, InterruptedException {
 
         HttpClient client = HttpClient.newBuilder()
@@ -23,85 +30,140 @@ public class ResumableDownloader {
                 .connectTimeout(Duration.ofSeconds(15))
                 .build();
 
+        ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "download-stall-watchdog");
+            t.setDaemon(true);
+            return t;
+        });
+
         Path partFile = destination.resolveSibling(destination.getFileName() + ".part");
         Path metaFile = destination.resolveSibling(destination.getFileName() + ".etag");
 
         int attempt = 0;
 
-        while (true) {
-            long existingBytes = Files.exists(partFile) ? Files.size(partFile) : 0L;
-            String savedValidator = readValidator(metaFile);
+        try {
+            while (true) {
+                long existingBytes = Files.exists(partFile) ? Files.size(partFile) : 0L;
+                String savedValidator = readValidator(metaFile);
 
-            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(uri).GET();
+                HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(uri).GET();
 
-            if (existingBytes > 0) {
-                reqBuilder.header("Range", "bytes=" + existingBytes + "-");
-                if (savedValidator != null) {
-                    reqBuilder.header("If-Range", savedValidator);
-                }
-            }
-
-            try {
-                HttpResponse<InputStream> response =
-                        client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
-
-                int status = response.statusCode();
-
-                if (status == 416) {
-                    finalizeDownload(partFile, metaFile, destination);
-                    System.out.println("\rDownload already complete.");
-                    return;
-                }
-
-                if (status != 200 && status != 206) {
-                    throw new IOException("Unexpected HTTP status: " + status);
-                }
-
-                extractValidator(response.headers()).ifPresent(token -> writeValidator(metaFile, token));
-
-                StandardOpenOption writeMode;
-                long startOffset;
-                if (status == 206) {
-                    writeMode = StandardOpenOption.APPEND;
-                    startOffset = existingBytes;
-                } else {
-                    if (existingBytes > 0) {
-                        System.out.println("\nRemote file changed or Range ignored; restarting from byte 0.");
+                if (existingBytes > 0) {
+                    reqBuilder.header("Range", "bytes=" + existingBytes + "-");
+                    if (savedValidator != null) {
+                        reqBuilder.header("If-Range", savedValidator);
                     }
-                    writeMode = StandardOpenOption.TRUNCATE_EXISTING;
-                    startOffset = 0L;
                 }
 
-                long totalBytes = resolveTotalBytes(response.headers(), status, startOffset);
+                AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+                AtomicBoolean stalled = new AtomicBoolean(false);
+                AtomicReference<InputStream> activeStream = new AtomicReference<>();
+                Thread callerThread = Thread.currentThread();
+                long stallTimeoutNanos = readStallTimeout.toNanos();
 
-                try (InputStream in = response.body();
-                     OutputStream out = Files.newOutputStream(
-                             partFile, StandardOpenOption.CREATE, writeMode)) {
-                    copyWithProgress(in, out, startOffset, totalBytes);
+                // Check every 1 second whether data has arrived within readStallTimeout
+                ScheduledFuture<?> watchdogTask = watchdog.scheduleAtFixedRate(() -> {
+                    if (System.nanoTime() - lastActivityNanos.get() > stallTimeoutNanos) {
+                        if (stalled.compareAndSet(false, true)) {
+                            InputStream in = activeStream.get();
+                            if (in != null) {
+                                try {
+                                    in.close(); // Unblocks in.read(...) with an IOException
+                                } catch (IOException ignored) {
+                                }
+                            } else {
+                                // Stalled waiting for HTTP response headers
+                                callerThread.interrupt();
+                            }
+                        }
+                    }
+                }, 1, 1, TimeUnit.SECONDS);
+
+                try {
+                    HttpResponse<InputStream> response =
+                            client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
+
+                    lastActivityNanos.set(System.nanoTime());
+                    int status = response.statusCode();
+
+                    if (status == 416) {
+                        finalizeDownload(partFile, metaFile, destination);
+                        System.out.println("\rDownload already complete.");
+                        return;
+                    }
+
+                    if (status != 200 && status != 206) {
+                        throw new IOException("Unexpected HTTP status: " + status);
+                    }
+
+                    extractValidator(response.headers()).ifPresent(token -> writeValidator(metaFile, token));
+
+                    StandardOpenOption writeMode;
+                    long startOffset;
+                    if (status == 206) {
+                        writeMode = StandardOpenOption.APPEND;
+                        startOffset = existingBytes;
+                    } else {
+                        if (existingBytes > 0) {
+                            System.out.println("\nRemote file changed or Range ignored; restarting from byte 0.");
+                        }
+                        writeMode = StandardOpenOption.TRUNCATE_EXISTING;
+                        startOffset = 0L;
+                    }
+
+                    long totalBytes = resolveTotalBytes(response.headers(), status, startOffset);
+
+                    try (InputStream in = response.body();
+                         OutputStream out = Files.newOutputStream(
+                                 partFile, StandardOpenOption.CREATE, writeMode)) {
+                        activeStream.set(in);
+                        copyWithProgress(in, out, startOffset, totalBytes, lastActivityNanos);
+                    }
+
+                    finalizeDownload(partFile, metaFile, destination);
+                    System.out.println("\nDownload finished successfully.");
+                    return;
+
+                } catch (InterruptedException ie) {
+                    // Distinguish between a stall-triggered interrupt during client.send() and a real thread interrupt
+                    if (stalled.get()) {
+                        Thread.interrupted(); // Clear interrupt flag
+                        handleRetry(new IOException("Connection stalled waiting for headers (" + readStallTimeout.toSeconds() + "s)"),
+                                ++attempt, maxRetries, partFile);
+                    } else {
+                        throw ie;
+                    }
+                } catch (IOException e) {
+                    IOException effectiveError = stalled.get()
+                            ? new IOException("Read stalled for " + readStallTimeout.toSeconds() + "s", e)
+                            : e;
+                    handleRetry(effectiveError, ++attempt, maxRetries, partFile);
+                } finally {
+                    watchdogTask.cancel(false);
                 }
-
-                finalizeDownload(partFile, metaFile, destination);
-                System.out.println("\nDownload finished successfully.");
-                return;
-
-            } catch (IOException e) {
-                attempt++;
-                System.out.println(); // Move off progress bar line before printing error
-                if (attempt > maxRetries) {
-                    throw new IOException("Failed after " + maxRetries + " retries", e);
-                }
-                long currentSize = Files.exists(partFile) ? Files.size(partFile) : 0L;
-                System.err.printf("Disconnected (%s). Retrying (%d/%d) from byte %d...%n",
-                        e.getMessage(), attempt, maxRetries, currentSize);
-
-                Thread.sleep(Duration.ofSeconds(Math.min(2L * attempt, 10L)));
             }
+        } finally {
+            watchdog.shutdownNow();
         }
     }
 
+    private static void handleRetry(IOException error, int attempt, int maxRetries, Path partFile)
+            throws IOException, InterruptedException {
+        System.out.println(); // Move off progress bar line
+        if (attempt > maxRetries) {
+            throw new IOException("Failed after " + maxRetries + " retries", error);
+        }
+        long currentSize = Files.exists(partFile) ? Files.size(partFile) : 0L;
+        System.err.printf("%s. Retrying (%d/%d) from byte %d...%n",
+                error.getMessage(), attempt, maxRetries, currentSize);
+
+        Thread.sleep(Duration.ofSeconds(Math.min(2L * attempt, 10L)));
+    }
+
     private static void copyWithProgress(InputStream in, OutputStream out,
-                                         long startOffset, long totalBytes) throws IOException {
-        byte[] buffer = new byte[64 * 1024]; // 64 KB buffer
+                                         long startOffset, long totalBytes,
+                                         AtomicLong lastActivityNanos) throws IOException {
+        byte[] buffer = new byte[64 * 1024];
         long downloadedTotal = startOffset;
         long sessionBytes = 0L;
 
@@ -113,17 +175,16 @@ public class ResumableDownloader {
 
         int read;
         while ((read = in.read(buffer)) != -1) {
+            lastActivityNanos.set(System.nanoTime()); // Reset stall timer on every received chunk
             out.write(buffer, 0, read);
             downloadedTotal += read;
             sessionBytes += read;
 
             long now = System.nanoTime();
-            // Refresh console ~5 times per second (every 200ms)
             if (now - lastPrintNanos >= 200_000_000L) {
                 double intervalSec = (now - lastSampleNanos) / 1_000_000_000.0;
                 double instantSpeed = (sessionBytes - lastSampleBytes) / intervalSec;
 
-                // Exponential moving average (30% new sample, 70% history) for stable ETA
                 smoothedBytesPerSec = (smoothedBytesPerSec == 0.0)
                         ? instantSpeed
                         : (0.3 * instantSpeed) + (0.7 * smoothedBytesPerSec);
@@ -136,10 +197,8 @@ public class ResumableDownloader {
             }
         }
 
-        // Final 100% render
         double totalElapsedSec = Math.max((System.nanoTime() - startTimeNanos) / 1_000_000_000.0, 0.001);
-        double avgSpeed = sessionBytes / totalElapsedSec;
-        printProgressBar(downloadedTotal, totalBytes, avgSpeed);
+        printProgressBar(downloadedTotal, totalBytes, sessionBytes / totalElapsedSec);
     }
 
     private static void printProgressBar(long current, long total, double bytesPerSec) {
@@ -162,7 +221,6 @@ public class ResumableDownloader {
             System.out.printf("\r[%s] %5.1f%% | %s / %s | %s | ETA %s   ",
                     bar, ratio * 100.0, formatBytes(current), formatBytes(total), speedStr, etaStr);
         } else {
-            // Fallback when server uses chunked encoding without Content-Length
             System.out.printf("\rDownloaded: %s | %s   ", formatBytes(current), speedStr);
         }
         System.out.flush();
@@ -170,7 +228,6 @@ public class ResumableDownloader {
 
     private static long resolveTotalBytes(HttpHeaders headers, int status, long startOffset) {
         if (status == 206) {
-            // Content-Range format: "bytes 1024-2047/2048" or "bytes 1024-2047/*"
             Optional<String> contentRange = headers.firstValue("Content-Range");
             if (contentRange.isPresent()) {
                 String val = contentRange.get();
@@ -241,7 +298,8 @@ public class ResumableDownloader {
         downloadWithResume(
                 URI.create("https://example.com"),
                 Path.of("large-archive.zip"),
-                5
+                5,
+                Duration.ofSeconds(15) // Abort & retry if zero bytes arrive for 15 seconds
         );
     }
 }
