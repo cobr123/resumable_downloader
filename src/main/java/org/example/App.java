@@ -1,24 +1,24 @@
-import org.example.ResumableDownloader;
+package org.example;
 
 import java.net.URI;
-import java.nio.file.Path;
 import java.time.Duration;
 
 public final class App {
     public static void main(String[] args) throws Exception {
         ResumableDownloader downloader = ResumableDownloader.newBuilder()
-                .bearerToken("your-api-token")
-                .header("User-Agent", "MyDownloader/1.0")
-                .maxRetries(8)
-                .retryBackoff(Duration.ofSeconds(2), Duration.ofSeconds(30))
-                .readStallTimeout(Duration.ofSeconds(15))
-                .verifySha256("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+//                .threads(4)
+                .maxRetries(10)
+                .retryBackoff(Duration.ofSeconds(1), Duration.ofSeconds(2))
+                .readStallTimeout(Duration.ofSeconds(10))
+//                .verifySha256("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
                 .progressListener(ResumableDownloader.ProgressListener.console())
                 .build();
 
         downloader.download(
-                URI.create("https://example.com"),
-                Path.of("downloads/sdk-25.tar.gz")
-        );
+                "com.jetbrains.intellij.idea",
+                "idea",
+                "2026.2.3",
+                "jar",
+                URI.create("https://cache-redirector.jetbrains.com/www.jetbrains.com/intellij-repository/releases/com/jetbrains/intellij/idea/idea/2026.2.3/idea-2026.2.3-sources.jar"));
     }
 }

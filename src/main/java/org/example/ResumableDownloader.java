@@ -49,6 +49,7 @@ public final class ResumableDownloader {
         }
     }
 
+    private final int threads;
     private final HttpClient client;
     private final Map<String, String> headers;
     private final int maxRetries;
@@ -61,6 +62,7 @@ public final class ResumableDownloader {
     private final ProgressListener progressListener;
 
     private ResumableDownloader(Builder builder) {
+        this.threads = builder.threads;
         this.client = builder.client != null
                 ? builder.client
                 : HttpClient.newBuilder()
@@ -82,15 +84,40 @@ public final class ResumableDownloader {
         return new Builder();
     }
 
-    public Path download(URI uri, Path destination) throws IOException, InterruptedException {
+    public Path download(
+            String group,
+            String artifact,
+            String version,
+            String extension,
+            URI uri
+    ) throws IOException, InterruptedException {
         Objects.requireNonNull(uri, "uri");
-        Objects.requireNonNull(destination, "destination");
 
+        Path destination = Path.of(System.getenv("HOME"), ".gradle")
+                .resolve("manual-maven-repo", group.split("\\."))
+                .resolve(artifact, version)
+                .resolve(Path.of(uri.getPath()).getFileName());
+        System.out.println("destination = " + destination);
         Path parent = destination.toAbsolutePath().getParent();
         if (parent != null) {
             Files.createDirectories(parent);
         }
 
+        if (threads > 1) {
+            return downloadMultiThreaded(group, artifact, version, extension, uri, destination);
+        } else {
+            return downloadSingleThreaded(group, artifact, version, extension, uri, destination);
+        }
+    }
+
+    private Path downloadSingleThreaded(
+            String group,
+            String artifact,
+            String version,
+            String extension,
+            URI uri,
+            Path destination
+    ) throws IOException, InterruptedException {
         Path partFile = destination.resolveSibling(destination.getFileName() + ".part");
         Path metaFile = destination.resolveSibling(destination.getFileName() + ".etag");
 
@@ -149,6 +176,7 @@ public final class ResumableDownloader {
                     if (status == 416) {
                         verifyChecksumIfConfigured(partFile);
                         finalizeDownload(partFile, metaFile, destination);
+                        writePom(partFile, group, artifact, version, extension);
                         progressListener.onComplete(destination);
                         return destination;
                     }
@@ -180,6 +208,7 @@ public final class ResumableDownloader {
 
                     verifyChecksumIfConfigured(partFile);
                     finalizeDownload(partFile, metaFile, destination);
+                    writePom(partFile, group, artifact, version, extension);
                     progressListener.onComplete(destination);
                     return destination;
 
@@ -205,6 +234,150 @@ public final class ResumableDownloader {
             watchdog.shutdownNow();
         }
     }
+
+    private Path downloadMultiThreaded(
+            String group,
+            String artifact,
+            String version,
+            String extension,
+            URI uri,
+            Path destination
+    ) throws IOException, InterruptedException {
+        long totalBytes = getFileSize(uri);
+        if (totalBytes == -1) {
+            return downloadSingleThreaded(group, artifact, version, extension, uri, destination);
+        }
+
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        AtomicLong totalDownloaded = new AtomicLong(0);
+        java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+
+        long chunkSize = (totalBytes + threads - 1) / threads;
+
+        for (int i = 0; i < threads; i++) {
+            final int chunkIndex = i;
+            final long start = (long) i * chunkSize;
+            final long end = Math.min(start + chunkSize - 1, totalBytes - 1);
+            
+            if (start >= totalBytes) break;
+
+            futures.add(executor.submit(() -> {
+                try {
+                    downloadChunk(chunkIndex, start, end, totalBytes, uri, destination, totalDownloaded);
+                } catch (IOException | InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            }));
+        }
+
+        // Progress monitor thread
+        Thread monitor = new Thread(() -> {
+            long startTime = System.nanoTime();
+            long lastPrinted = 0;
+            while (!executor.isShutdown()) {
+                try {
+                    Thread.sleep(200);
+                    long current = totalDownloaded.get();
+                    long now = System.nanoTime();
+                    double elapsed = (now - startTime) / 1_000_000_000.0;
+                    double speed = current / elapsed;
+                    progressListener.onProgress(current, totalBytes, speed);
+                } catch (InterruptedException e) {
+                    break;
+                }
+            }
+        });
+        monitor.setDaemon(true);
+        monitor.start();
+
+        try {
+            for (java.util.concurrent.Future<?> future : futures) {
+                future.get();
+            }
+        } catch (java.util.concurrent.ExecutionException e) {
+            if (e.getCause() instanceof IOException ioException) throw ioException;
+            if (e.getCause() instanceof InterruptedException ie) throw ie;
+            throw new IOException(e.getCause());
+        } finally {
+            executor.shutdown();
+        }
+
+        mergeParts(destination, totalBytes);
+        
+        verifyChecksumIfConfigured(destination);
+        writePom(destination, group, artifact, version, extension);
+        progressListener.onComplete(destination);
+        return destination;
+    }
+
+    private long getFileSize(URI uri) throws IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder(uri)
+                .method("HEAD", HttpRequest.BodyPublishers.noBody())
+                .build();
+        HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
+        return response.headers().firstValueAsLong("Content-Length").orElse(-1L);
+    }
+
+    private void downloadChunk(int index, long start, long end, long totalBytes, URI uri, Path destination, AtomicLong totalDownloaded) 
+            throws IOException, InterruptedException {
+        Path chunkFile = destination.resolveSibling(destination.getFileName() + ".part" + index);
+        long existingBytes = Files.exists(chunkFile) ? Files.size(chunkFile) : 0L;
+        long currentStart = start + existingBytes;
+
+        if (currentStart > end) {
+            totalDownloaded.addAndGet(existingBytes);
+            return;
+        }
+
+        int attempt = 0;
+        while (true) {
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(uri).GET();
+            headers.forEach(reqBuilder::header);
+            reqBuilder.header("Range", "bytes=" + currentStart + "-" + end);
+            
+            try {
+                HttpResponse<InputStream> response = client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
+                if (response.statusCode() != 206 && response.statusCode() != 200) {
+                    throw new IOException("Unexpected status: " + response.statusCode());
+                }
+
+                try (InputStream in = response.body();
+                     OutputStream out = Files.newOutputStream(chunkFile, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
+                    
+                    byte[] buffer = new byte[bufferSize];
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, read);
+                        totalDownloaded.addAndGet(read);
+                    }
+                }
+                return;
+            } catch (IOException e) {
+                if (++attempt > maxRetries) throw e;
+                Thread.sleep(initialRetryDelay.toMillis() * attempt);
+                currentStart = Files.exists(chunkFile) ? Files.size(chunkFile) : start;
+                if (currentStart > end) return;
+            }
+        }
+    }
+
+    private void mergeParts(Path destination, long totalBytes) throws IOException {
+        try (java.nio.channels.FileChannel outChannel = java.nio.channels.FileChannel.open(destination, 
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)) {
+            outChannel.truncate(totalBytes);
+            for (int i = 0; i < threads; i++) {
+                Path chunkFile = destination.resolveSibling(destination.getFileName() + ".part" + i);
+                if (!Files.exists(chunkFile)) continue;
+                
+                long offset = (long) i * ((totalBytes + threads - 1) / threads);
+                try (java.nio.channels.FileChannel inChannel = java.nio.channels.FileChannel.open(chunkFile, java.nio.file.StandardOpenOption.READ)) {
+                    inChannel.transferTo(0, inChannel.size(), outChannel.position(offset));
+                }
+                Files.delete(chunkFile);
+            }
+        }
+    }
+
 
     private void handleRetry(IOException error, int attempt, Path partFile)
             throws IOException, InterruptedException {
@@ -340,7 +513,24 @@ public final class ResumableDownloader {
         Files.deleteIfExists(metaFile);
     }
 
+    private static void writePom(Path metaFile, String group, String artifact, String version, String extension) {
+        try {
+            String text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+                    "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n" +
+                    "    <modelVersion>4.0.0</modelVersion>\n" +
+                    "    <groupId>" + group + "</groupId>\n" +
+                    "    <artifactId>" + artifact + "</artifactId>\n" +
+                    "    <version>" + version + "</version>\n" +
+                    "    <packaging>" + extension + "</packaging>\n" +
+                    "</project>";
+            Files.writeString(metaFile, text,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        } catch (IOException ignored) {
+        }
+    }
+
     public static final class Builder {
+        private int threads = 1;
         private HttpClient client;
         private final Map<String, String> headers = new LinkedHashMap<>();
         private Duration connectTimeout = Duration.ofSeconds(15);
@@ -353,7 +543,14 @@ public final class ResumableDownloader {
         private String expectedChecksum;
         private ProgressListener progressListener = ProgressListener.noop();
 
-        private Builder() {}
+        private Builder() {
+        }
+
+        public Builder threads(int threads) {
+            if (threads < 1) throw new IllegalArgumentException("threads must be >= 1");
+            this.threads = threads;
+            return this;
+        }
 
         public Builder httpClient(HttpClient client) {
             this.client = Objects.requireNonNull(client);
