@@ -1,3 +1,5 @@
+package org.example;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -10,7 +12,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -20,24 +30,75 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
-public class ResumableDownloader {
+public final class ResumableDownloader {
 
-    public static void downloadWithResume(URI uri, Path destination, int maxRetries, Duration readStallTimeout)
-            throws IOException, InterruptedException {
+    @FunctionalInterface
+    public interface ProgressListener {
+        void onProgress(long bytesDownloaded, long totalBytes, double bytesPerSecond);
 
-        HttpClient client = HttpClient.newBuilder()
+        default void onRetry(int attempt, int maxRetries, long resumeOffset, Throwable cause) {}
+
+        default void onComplete(Path destination) {}
+
+        static ProgressListener noop() {
+            return (downloaded, total, speed) -> {};
+        }
+
+        static ProgressListener console() {
+            return new ConsoleProgressListener();
+        }
+    }
+
+    private final HttpClient client;
+    private final Map<String, String> headers;
+    private final int maxRetries;
+    private final Duration initialRetryDelay;
+    private final Duration maxRetryDelay;
+    private final Duration readStallTimeout;
+    private final int bufferSize;
+    private final String checksumAlgorithm;
+    private final String expectedChecksum;
+    private final ProgressListener progressListener;
+
+    private ResumableDownloader(Builder builder) {
+        this.client = builder.client != null
+                ? builder.client
+                : HttpClient.newBuilder()
                 .followRedirects(HttpClient.Redirect.NORMAL)
-                .connectTimeout(Duration.ofSeconds(15))
+                .connectTimeout(builder.connectTimeout)
                 .build();
+        this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(builder.headers));
+        this.maxRetries = builder.maxRetries;
+        this.initialRetryDelay = builder.initialRetryDelay;
+        this.maxRetryDelay = builder.maxRetryDelay;
+        this.readStallTimeout = builder.readStallTimeout;
+        this.bufferSize = builder.bufferSize;
+        this.checksumAlgorithm = builder.checksumAlgorithm;
+        this.expectedChecksum = builder.expectedChecksum;
+        this.progressListener = builder.progressListener;
+    }
 
-        ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "download-stall-watchdog");
-            t.setDaemon(true);
-            return t;
-        });
+    public static Builder newBuilder() {
+        return new Builder();
+    }
+
+    public Path download(URI uri, Path destination) throws IOException, InterruptedException {
+        Objects.requireNonNull(uri, "uri");
+        Objects.requireNonNull(destination, "destination");
+
+        Path parent = destination.toAbsolutePath().getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
 
         Path partFile = destination.resolveSibling(destination.getFileName() + ".part");
         Path metaFile = destination.resolveSibling(destination.getFileName() + ".etag");
+
+        ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "resumable-download-watchdog");
+            t.setDaemon(true);
+            return t;
+        });
 
         int attempt = 0;
 
@@ -47,6 +108,7 @@ public class ResumableDownloader {
                 String savedValidator = readValidator(metaFile);
 
                 HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(uri).GET();
+                headers.forEach(reqBuilder::header);
 
                 if (existingBytes > 0) {
                     reqBuilder.header("Range", "bytes=" + existingBytes + "-");
@@ -61,18 +123,16 @@ public class ResumableDownloader {
                 Thread callerThread = Thread.currentThread();
                 long stallTimeoutNanos = readStallTimeout.toNanos();
 
-                // Check every 1 second whether data has arrived within readStallTimeout
                 ScheduledFuture<?> watchdogTask = watchdog.scheduleAtFixedRate(() -> {
                     if (System.nanoTime() - lastActivityNanos.get() > stallTimeoutNanos) {
                         if (stalled.compareAndSet(false, true)) {
                             InputStream in = activeStream.get();
                             if (in != null) {
                                 try {
-                                    in.close(); // Unblocks in.read(...) with an IOException
+                                    in.close();
                                 } catch (IOException ignored) {
                                 }
                             } else {
-                                // Stalled waiting for HTTP response headers
                                 callerThread.interrupt();
                             }
                         }
@@ -87,9 +147,10 @@ public class ResumableDownloader {
                     int status = response.statusCode();
 
                     if (status == 416) {
+                        verifyChecksumIfConfigured(partFile);
                         finalizeDownload(partFile, metaFile, destination);
-                        System.out.println("\rDownload already complete.");
-                        return;
+                        progressListener.onComplete(destination);
+                        return destination;
                     }
 
                     if (status != 200 && status != 206) {
@@ -104,9 +165,6 @@ public class ResumableDownloader {
                         writeMode = StandardOpenOption.APPEND;
                         startOffset = existingBytes;
                     } else {
-                        if (existingBytes > 0) {
-                            System.out.println("\nRemote file changed or Range ignored; restarting from byte 0.");
-                        }
                         writeMode = StandardOpenOption.TRUNCATE_EXISTING;
                         startOffset = 0L;
                     }
@@ -120,16 +178,17 @@ public class ResumableDownloader {
                         copyWithProgress(in, out, startOffset, totalBytes, lastActivityNanos);
                     }
 
+                    verifyChecksumIfConfigured(partFile);
                     finalizeDownload(partFile, metaFile, destination);
-                    System.out.println("\nDownload finished successfully.");
-                    return;
+                    progressListener.onComplete(destination);
+                    return destination;
 
                 } catch (InterruptedException ie) {
-                    // Distinguish between a stall-triggered interrupt during client.send() and a real thread interrupt
                     if (stalled.get()) {
-                        Thread.interrupted(); // Clear interrupt flag
-                        handleRetry(new IOException("Connection stalled waiting for headers (" + readStallTimeout.toSeconds() + "s)"),
-                                ++attempt, maxRetries, partFile);
+                        Thread.interrupted();
+                        IOException stallErr = new IOException(
+                                "Connection stalled waiting for headers (" + readStallTimeout.toSeconds() + "s)");
+                        handleRetry(stallErr, ++attempt, partFile);
                     } else {
                         throw ie;
                     }
@@ -137,7 +196,7 @@ public class ResumableDownloader {
                     IOException effectiveError = stalled.get()
                             ? new IOException("Read stalled for " + readStallTimeout.toSeconds() + "s", e)
                             : e;
-                    handleRetry(effectiveError, ++attempt, maxRetries, partFile);
+                    handleRetry(effectiveError, ++attempt, partFile);
                 } finally {
                     watchdogTask.cancel(false);
                 }
@@ -147,23 +206,25 @@ public class ResumableDownloader {
         }
     }
 
-    private static void handleRetry(IOException error, int attempt, int maxRetries, Path partFile)
+    private void handleRetry(IOException error, int attempt, Path partFile)
             throws IOException, InterruptedException {
-        System.out.println(); // Move off progress bar line
         if (attempt > maxRetries) {
-            throw new IOException("Failed after " + maxRetries + " retries", error);
+            throw new IOException("Download failed after " + maxRetries + " retries", error);
         }
         long currentSize = Files.exists(partFile) ? Files.size(partFile) : 0L;
-        System.err.printf("%s. Retrying (%d/%d) from byte %d...%n",
-                error.getMessage(), attempt, maxRetries, currentSize);
+        progressListener.onRetry(attempt, maxRetries, currentSize, error);
 
-        Thread.sleep(Duration.ofSeconds(Math.min(2L * attempt, 10L)));
+        long delayMillis = Math.min(
+                initialRetryDelay.toMillis() * attempt,
+                maxRetryDelay.toMillis()
+        );
+        Thread.sleep(delayMillis);
     }
 
-    private static void copyWithProgress(InputStream in, OutputStream out,
-                                         long startOffset, long totalBytes,
-                                         AtomicLong lastActivityNanos) throws IOException {
-        byte[] buffer = new byte[64 * 1024];
+    private void copyWithProgress(InputStream in, OutputStream out,
+                                  long startOffset, long totalBytes,
+                                  AtomicLong lastActivityNanos) throws IOException {
+        byte[] buffer = new byte[bufferSize];
         long downloadedTotal = startOffset;
         long sessionBytes = 0L;
 
@@ -175,7 +236,7 @@ public class ResumableDownloader {
 
         int read;
         while ((read = in.read(buffer)) != -1) {
-            lastActivityNanos.set(System.nanoTime()); // Reset stall timer on every received chunk
+            lastActivityNanos.set(System.nanoTime());
             out.write(buffer, 0, read);
             downloadedTotal += read;
             sessionBytes += read;
@@ -189,7 +250,7 @@ public class ResumableDownloader {
                         ? instantSpeed
                         : (0.3 * instantSpeed) + (0.7 * smoothedBytesPerSec);
 
-                printProgressBar(downloadedTotal, totalBytes, smoothedBytesPerSec);
+                progressListener.onProgress(downloadedTotal, totalBytes, smoothedBytesPerSec);
 
                 lastPrintNanos = now;
                 lastSampleNanos = now;
@@ -198,32 +259,31 @@ public class ResumableDownloader {
         }
 
         double totalElapsedSec = Math.max((System.nanoTime() - startTimeNanos) / 1_000_000_000.0, 0.001);
-        printProgressBar(downloadedTotal, totalBytes, sessionBytes / totalElapsedSec);
+        progressListener.onProgress(downloadedTotal, totalBytes, sessionBytes / totalElapsedSec);
     }
 
-    private static void printProgressBar(long current, long total, double bytesPerSec) {
-        String speedStr = formatBytes((long) bytesPerSec) + "/s";
-
-        if (total > 0) {
-            int barWidth = 30;
-            double ratio = Math.min(1.0, (double) current / total);
-            int filled = (int) (ratio * barWidth);
-
-            String bar = "=".repeat(Math.max(0, filled > 0 ? filled - 1 : 0))
-                    + (filled > 0 && filled < barWidth ? ">" : (filled == barWidth ? "=" : ""))
-                    + " ".repeat(Math.max(0, barWidth - filled));
-
-            long remainingBytes = Math.max(0L, total - current);
-            String etaStr = (bytesPerSec > 0)
-                    ? formatDuration((long) (remainingBytes / bytesPerSec))
-                    : "--:--";
-
-            System.out.printf("\r[%s] %5.1f%% | %s / %s | %s | ETA %s   ",
-                    bar, ratio * 100.0, formatBytes(current), formatBytes(total), speedStr, etaStr);
-        } else {
-            System.out.printf("\rDownloaded: %s | %s   ", formatBytes(current), speedStr);
+    private void verifyChecksumIfConfigured(Path file) throws IOException {
+        if (checksumAlgorithm == null || expectedChecksum == null) {
+            return;
         }
-        System.out.flush();
+        try {
+            MessageDigest digest = MessageDigest.getInstance(checksumAlgorithm);
+            try (InputStream is = Files.newInputStream(file);
+                 DigestInputStream dis = new DigestInputStream(is, digest)) {
+                byte[] buf = new byte[bufferSize];
+                while (dis.read(buf) != -1) {
+                    // Hashing stream
+                }
+            }
+            String actual = HexFormat.of().formatHex(digest.digest());
+            if (!actual.equalsIgnoreCase(expectedChecksum.trim())) {
+                throw new IOException(String.format(
+                        "%s checksum mismatch: expected %s but got %s",
+                        checksumAlgorithm, expectedChecksum, actual));
+            }
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalArgumentException("Unsupported checksum algorithm: " + checksumAlgorithm, e);
+        }
     }
 
     private static long resolveTotalBytes(HttpHeaders headers, int status, long startOffset) {
@@ -245,20 +305,6 @@ public class ResumableDownloader {
         }
         long contentLength = headers.firstValueAsLong("Content-Length").orElse(-1L);
         return contentLength > 0 ? startOffset + contentLength : -1L;
-    }
-
-    private static String formatBytes(long bytes) {
-        if (bytes < 1024) return bytes + " B";
-        int exp = (int) (Math.log(bytes) / Math.log(1024));
-        char unit = "KMGTPE".charAt(exp - 1);
-        return String.format("%.1f %ciB", bytes / Math.pow(1024, exp), unit);
-    }
-
-    private static String formatDuration(long seconds) {
-        long h = seconds / 3600;
-        long m = (seconds % 3600) / 60;
-        long s = seconds % 60;
-        return h > 0 ? String.format("%d:%02d:%02d", h, m, s) : String.format("%02d:%02d", m, s);
     }
 
     private static Optional<String> extractValidator(HttpHeaders headers) {
@@ -294,12 +340,134 @@ public class ResumableDownloader {
         Files.deleteIfExists(metaFile);
     }
 
-    public static void main(String[] args) throws Exception {
-        downloadWithResume(
-                URI.create("https://example.com"),
-                Path.of("large-archive.zip"),
-                5,
-                Duration.ofSeconds(15) // Abort & retry if zero bytes arrive for 15 seconds
-        );
+    public static final class Builder {
+        private HttpClient client;
+        private final Map<String, String> headers = new LinkedHashMap<>();
+        private Duration connectTimeout = Duration.ofSeconds(15);
+        private Duration readStallTimeout = Duration.ofSeconds(20);
+        private int maxRetries = 5;
+        private Duration initialRetryDelay = Duration.ofSeconds(2);
+        private Duration maxRetryDelay = Duration.ofSeconds(15);
+        private int bufferSize = 64 * 1024;
+        private String checksumAlgorithm;
+        private String expectedChecksum;
+        private ProgressListener progressListener = ProgressListener.noop();
+
+        private Builder() {}
+
+        public Builder httpClient(HttpClient client) {
+            this.client = Objects.requireNonNull(client);
+            return this;
+        }
+
+        public Builder header(String name, String value) {
+            this.headers.put(Objects.requireNonNull(name), Objects.requireNonNull(value));
+            return this;
+        }
+
+        public Builder bearerToken(String token) {
+            return header("Authorization", "Bearer " + Objects.requireNonNull(token));
+        }
+
+        public Builder connectTimeout(Duration connectTimeout) {
+            this.connectTimeout = Objects.requireNonNull(connectTimeout);
+            return this;
+        }
+
+        public Builder readStallTimeout(Duration readStallTimeout) {
+            this.readStallTimeout = Objects.requireNonNull(readStallTimeout);
+            return this;
+        }
+
+        public Builder maxRetries(int maxRetries) {
+            if (maxRetries < 0) throw new IllegalArgumentException("maxRetries must be >= 0");
+            this.maxRetries = maxRetries;
+            return this;
+        }
+
+        public Builder retryBackoff(Duration initialDelay, Duration maxDelay) {
+            this.initialRetryDelay = Objects.requireNonNull(initialDelay);
+            this.maxRetryDelay = Objects.requireNonNull(maxDelay);
+            return this;
+        }
+
+        public Builder bufferSize(int bufferSize) {
+            if (bufferSize <= 0) throw new IllegalArgumentException("bufferSize must be > 0");
+            this.bufferSize = bufferSize;
+            return this;
+        }
+
+        public Builder verifySha256(String expectedHex) {
+            this.checksumAlgorithm = "SHA-256";
+            this.expectedChecksum = Objects.requireNonNull(expectedHex);
+            return this;
+        }
+
+        public Builder verifyChecksum(String algorithm, String expectedHex) {
+            this.checksumAlgorithm = Objects.requireNonNull(algorithm);
+            this.expectedChecksum = Objects.requireNonNull(expectedHex);
+            return this;
+        }
+
+        public Builder progressListener(ProgressListener listener) {
+            this.progressListener = Objects.requireNonNull(listener);
+            return this;
+        }
+
+        public ResumableDownloader build() {
+            return new ResumableDownloader(this);
+        }
+    }
+
+    private static final class ConsoleProgressListener implements ProgressListener {
+        @Override
+        public void onProgress(long current, long total, double bytesPerSec) {
+            String speedStr = formatBytes((long) bytesPerSec) + "/s";
+            if (total > 0) {
+                int barWidth = 30;
+                double ratio = Math.min(1.0, (double) current / total);
+                int filled = (int) (ratio * barWidth);
+
+                String bar = "=".repeat(Math.max(0, filled > 0 ? filled - 1 : 0))
+                        + (filled > 0 && filled < barWidth ? ">" : (filled == barWidth ? "=" : ""))
+                        + " ".repeat(Math.max(0, barWidth - filled));
+
+                long remainingBytes = Math.max(0L, total - current);
+                String etaStr = (bytesPerSec > 0)
+                        ? formatDuration((long) (remainingBytes / bytesPerSec))
+                        : "--:--";
+
+                System.out.printf("\r[%s] %5.1f%% | %s / %s | %s | ETA %s   ",
+                        bar, ratio * 100.0, formatBytes(current), formatBytes(total), speedStr, etaStr);
+            } else {
+                System.out.printf("\rDownloaded: %s | %s   ", formatBytes(current), speedStr);
+            }
+            System.out.flush();
+        }
+
+        @Override
+        public void onRetry(int attempt, int maxRetries, long resumeOffset, Throwable cause) {
+            System.err.printf("%n%s. Retrying (%d/%d) from byte %d...%n",
+                    cause.getMessage(), attempt, maxRetries, resumeOffset);
+        }
+
+        @Override
+        public void onComplete(Path destination) {
+            System.out.println("\nSaved to " + destination);
+        }
+
+        private static String formatBytes(long bytes) {
+            if (bytes < 1024) return bytes + " B";
+            int exp = (int) (Math.log(bytes) / Math.log(1024));
+            char unit = "KMGTPE".charAt(exp - 1);
+            return String.format("%.1f %ciB", bytes / Math.pow(1024, exp), unit);
+        }
+
+        private static String formatDuration(long seconds) {
+            long h = seconds / 3600;
+            long m = (seconds % 3600) / 60;
+            long s = seconds % 60;
+            return h > 0 ? String.format("%d:%02d:%02d", h, m, s) : String.format("%02d:%02d", m, s);
+        }
     }
 }
