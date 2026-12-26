@@ -122,17 +122,22 @@ public final class ResumableDownloader {
         }
 
         String pomUriStr = uri.getScheme() + "://" + uri.getHost() + path.substring(0, lastSlash + 1) + pomFilename;
-        System.out.println("pomUri = " + pomUriStr);
+        System.out.println("pom url " + pomUriStr);
         URI pomUri = URI.create(pomUriStr);
 
         HttpRequest request = HttpRequest.newBuilder(pomUri).GET().build();
-        HttpResponse<byte[]> response = client.send(request, HttpResponse.BodyHandlers.ofByteArray());
+        HttpResponse<byte[]> response = null;
+        try {
+            response = client.send(request, HttpResponse.BodyHandlers.ofByteArray());
+        } catch (IOException e) {
+            response = null;
+        }
 
-        if (response.statusCode() != 200) {
+        if (response == null || response.statusCode() != 200) {
             // Fallback: try original filename without extension + .pom
             if (!pomFilename.equals(filename.substring(0, filename.lastIndexOf('.')) + ".pom")) {
                 pomUriStr = uri.getScheme() + "://" + uri.getHost() + path.substring(0, lastSlash + 1) + filename.substring(0, filename.lastIndexOf('.')) + ".pom";
-                System.out.println("Fallback: pomUri = " + pomUriStr);
+                System.out.println("Fallback: pom url " + pomUriStr);
                 pomUri = URI.create(pomUriStr);
                 response = client.send(HttpRequest.newBuilder(pomUri).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
             }
@@ -160,6 +165,7 @@ public final class ResumableDownloader {
         Path pomPath = parent.resolve(artifact + "-" + version + ".pom");
         try {
             Files.write(pomPath, content, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            System.out.println("\nPom saved to " + pomPath);
         } catch (IOException ignored) {
         }
     }

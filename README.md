@@ -11,7 +11,7 @@ java \
 Обязательный параметр только *url*
 ```sh 
 java \
-  -Durl='https://cache-redirector.jetbrains.com/www.jetbrains.com/intellij-repository/releases/com/jetbrains/intellij/idea/idea/2026.2.3/idea-2026.2.3-sources.jar' \
+  -Durl='https://cache-redirector.jetbrains.com/www.jetbrains.com/intellij-repository/releases/com/jetbrains/intellij/idea/idea/2026.2.3/idea-2026.2.3.zip' \
    ResumableDownloader.java
 ```
 Результат: group, artifact и version будут прочитаны из pom-файла
