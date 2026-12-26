@@ -29,11 +29,19 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.ParserConfigurationException;
+import javax.xml.xpath.XPath;
+import javax.xml.xpath.XPathExpressionException;
+import javax.xml.xpath.XPathFactory;
+
+import org.w3c.dom.Document;
+import org.xml.sax.SAXException;
 
 public final class ResumableDownloader {
 
     public static void main(String[] args) throws Exception {
-        if (System.getProperty("url") == null){
+        if (System.getProperty("url") == null) {
             System.err.println("'url' is required parameter");
             System.err.println("example: java -Durl='https://example.com/my-library-1.0.jar' ResumableDownloader.java");
             return;
@@ -51,75 +59,18 @@ public final class ResumableDownloader {
                 .progressListener(ResumableDownloader.ProgressListener.console())
                 .build();
 
-        downloader.download(
-                System.getProperty("group", "com.jetbrains.intellij.idea"),
-                System.getProperty("artifact", "idea"),
-                System.getProperty("version", "2026.2.3"),
-                System.getProperty("extension", "jar"),
-                URI.create(System.getProperty("url", "https://cache-redirector.jetbrains.com/www.jetbrains.com/intellij-repository/releases/com/jetbrains/intellij/idea/idea/2026.2.3/idea-2026.2.3-sources.jar"))
-        );
-    }
-
-    @FunctionalInterface
-    public interface ProgressListener {
-        void onProgress(long bytesDownloaded, long totalBytes, double bytesPerSecond);
-
-        default void onRetry(int attempt, int maxRetries, long resumeOffset, Throwable cause) {}
-
-        default void onComplete(Path destination) {}
-
-        static ProgressListener noop() {
-            return (downloaded, total, speed) -> {};
-        }
-
-        static ProgressListener console() {
-            return new ConsoleProgressListener();
-        }
-    }
-
-    private final int threads;
-    private final HttpClient client;
-    private final Map<String, String> headers;
-    private final int maxRetries;
-    private final Duration initialRetryDelay;
-    private final Duration maxRetryDelay;
-    private final Duration readStallTimeout;
-    private final int bufferSize;
-    private final String checksumAlgorithm;
-    private final String expectedChecksum;
-    private final ProgressListener progressListener;
-
-    private ResumableDownloader(Builder builder) {
-        this.threads = builder.threads;
-        this.client = builder.client != null
-                ? builder.client
-                : HttpClient.newBuilder()
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .connectTimeout(builder.connectTimeout)
-                .build();
-        this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(builder.headers));
-        this.maxRetries = builder.maxRetries;
-        this.initialRetryDelay = builder.initialRetryDelay;
-        this.maxRetryDelay = builder.maxRetryDelay;
-        this.readStallTimeout = builder.readStallTimeout;
-        this.bufferSize = builder.bufferSize;
-        this.checksumAlgorithm = builder.checksumAlgorithm;
-        this.expectedChecksum = builder.expectedChecksum;
-        this.progressListener = builder.progressListener;
-    }
-
-    public static Builder newBuilder() {
-        return new Builder();
+        downloader.download(URI.create(System.getProperty("url")));
     }
 
     public Path download(
-            String group,
-            String artifact,
-            String version,
-            String extension,
             URI uri
-    ) throws IOException, InterruptedException {
+    ) throws IOException, InterruptedException, XPathExpressionException, ParserConfigurationException, SAXException {
         Objects.requireNonNull(uri, "uri");
+
+        PomMetadata pom = fetchPomMetadata(uri);
+        String group = pom.group();
+        String artifact = pom.artifact();
+        String version = pom.version();
 
         Path destination = Path.of(System.getenv("HOME"), ".gradle")
                 .resolve("manual-maven-repo", group.split("\\."))
@@ -132,17 +83,88 @@ public final class ResumableDownloader {
         }
 
         if (threads > 1) {
-            return downloadMultiThreaded(group, artifact, version, extension, uri, destination);
+            Path result = downloadMultiThreaded(uri, destination);
+            savePom(parent, artifact, version, pom.content());
+            return result;
         } else {
-            return downloadSingleThreaded(group, artifact, version, extension, uri, destination);
+            Path result = downloadSingleThreaded(uri, destination);
+            savePom(parent, artifact, version, pom.content());
+            return result;
+        }
+    }
+
+    private PomMetadata fetchPomMetadata(URI uri) throws IOException, InterruptedException, ParserConfigurationException, SAXException, XPathExpressionException {
+        String path = uri.getPath();
+        int lastSlash = path.lastIndexOf('/');
+        String filename = path.substring(lastSlash + 1);
+
+        String pomFilename = filename;
+        int dotIdx = filename.lastIndexOf('.');
+        if (dotIdx != -1) {
+            String nameWithoutExt = filename.substring(0, dotIdx);
+            int dashIdx = nameWithoutExt.lastIndexOf('-');
+            if (dashIdx != -1) {
+                // Try to strip classifier (e.g., -sources, -javadoc)
+                // This is a heuristic.
+                String potentialBase = nameWithoutExt.substring(0, dashIdx);
+                // In a real world scenario, we'd check if potentialBase.pom exists.
+                // For simplicity, we'll try to strip the last part if it looks like a classifier.
+                // Common classifiers: sources, javadoc, classifier-name.
+                // If we can't be sure, we just use the filename without extension + .pom
+                // But if it's "idea-2026.2.3-sources.jar", we want "idea-2026.2.3.pom"
+                // Let's try to detect if there's a version-like pattern.
+                // Since we don't have a full maven resolver, we'll try the most likely one:
+                // remove the last dash-separated part and append .pom
+                pomFilename = potentialBase + ".pom";
+            } else {
+                pomFilename = nameWithoutExt + ".pom";
+            }
+        }
+
+        String pomUriStr = uri.getScheme() + "://" + uri.getHost() + path.substring(0, lastSlash + 1) + pomFilename;
+        System.out.println("pomUri = " + pomUriStr);
+        URI pomUri = URI.create(pomUriStr);
+
+        HttpRequest request = HttpRequest.newBuilder(pomUri).GET().build();
+        HttpResponse<byte[]> response = client.send(request, HttpResponse.BodyHandlers.ofByteArray());
+
+        if (response.statusCode() != 200) {
+            // Fallback: try original filename without extension + .pom
+            if (!pomFilename.equals(filename.substring(0, filename.lastIndexOf('.')) + ".pom")) {
+                pomUriStr = uri.getScheme() + "://" + uri.getHost() + path.substring(0, lastSlash + 1) + filename.substring(0, filename.lastIndexOf('.')) + ".pom";
+                System.out.println("Fallback: pomUri = " + pomUriStr);
+                pomUri = URI.create(pomUriStr);
+                response = client.send(HttpRequest.newBuilder(pomUri).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+            }
+            if (response.statusCode() != 200) {
+                throw new IOException("Failed to download POM from " + pomUri + " status: " + response.statusCode());
+            }
+        }
+
+        byte[] content = response.body();
+        Document doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(new java.io.ByteArrayInputStream(content));
+        XPath xpath = XPathFactory.newInstance().newXPath();
+
+        String groupId = xpath.evaluate("/project/groupId", doc);
+        String artifactId = xpath.evaluate("/project/artifactId", doc);
+        String version = xpath.evaluate("/project/version", doc);
+
+        if (groupId.isEmpty() || artifactId.isEmpty() || version.isEmpty()) {
+            throw new IOException("POM is missing essential coordinates (group, artifact, or version)");
+        }
+
+        return new PomMetadata(groupId, artifactId, version, content);
+    }
+
+    private void savePom(Path parent, String artifact, String version, byte[] content) {
+        Path pomPath = parent.resolve(artifact + "-" + version + ".pom");
+        try {
+            Files.write(pomPath, content, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        } catch (IOException ignored) {
         }
     }
 
     private Path downloadSingleThreaded(
-            String group,
-            String artifact,
-            String version,
-            String extension,
             URI uri,
             Path destination
     ) throws IOException, InterruptedException {
@@ -204,7 +226,6 @@ public final class ResumableDownloader {
                     if (status == 416) {
                         verifyChecksumIfConfigured(partFile);
                         finalizeDownload(partFile, metaFile, destination);
-                        writePom(partFile, group, artifact, version, extension);
                         progressListener.onComplete(destination);
                         return destination;
                     }
@@ -236,7 +257,6 @@ public final class ResumableDownloader {
 
                     verifyChecksumIfConfigured(partFile);
                     finalizeDownload(partFile, metaFile, destination);
-                    writePom(partFile, group, artifact, version, extension);
                     progressListener.onComplete(destination);
                     return destination;
 
@@ -264,16 +284,12 @@ public final class ResumableDownloader {
     }
 
     private Path downloadMultiThreaded(
-            String group,
-            String artifact,
-            String version,
-            String extension,
             URI uri,
             Path destination
     ) throws IOException, InterruptedException {
         long totalBytes = getFileSize(uri);
         if (totalBytes == -1) {
-            return downloadSingleThreaded(group, artifact, version, extension, uri, destination);
+            return downloadSingleThreaded(uri, destination);
         }
 
         java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newFixedThreadPool(threads);
@@ -286,7 +302,7 @@ public final class ResumableDownloader {
             final int chunkIndex = i;
             final long start = (long) i * chunkSize;
             final long end = Math.min(start + chunkSize - 1, totalBytes - 1);
-            
+
             if (start >= totalBytes) break;
 
             futures.add(executor.submit(() -> {
@@ -331,9 +347,8 @@ public final class ResumableDownloader {
         }
 
         mergeParts(destination, totalBytes);
-        
+
         verifyChecksumIfConfigured(destination);
-        writePom(destination, group, artifact, version, extension);
         progressListener.onComplete(destination);
         return destination;
     }
@@ -346,7 +361,7 @@ public final class ResumableDownloader {
         return response.headers().firstValueAsLong("Content-Length").orElse(-1L);
     }
 
-    private void downloadChunk(int index, long start, long end, long totalBytes, URI uri, Path destination, AtomicLong totalDownloaded) 
+    private void downloadChunk(int index, long start, long end, long totalBytes, URI uri, Path destination, AtomicLong totalDownloaded)
             throws IOException, InterruptedException {
         Path chunkFile = destination.resolveSibling(destination.getFileName() + ".part" + index);
         long existingBytes = Files.exists(chunkFile) ? Files.size(chunkFile) : 0L;
@@ -362,7 +377,7 @@ public final class ResumableDownloader {
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(uri).GET();
             headers.forEach(reqBuilder::header);
             reqBuilder.header("Range", "bytes=" + currentStart + "-" + end);
-            
+
             try {
                 HttpResponse<InputStream> response = client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
                 if (response.statusCode() != 206 && response.statusCode() != 200) {
@@ -371,7 +386,7 @@ public final class ResumableDownloader {
 
                 try (InputStream in = response.body();
                      OutputStream out = Files.newOutputStream(chunkFile, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
-                    
+
                     byte[] buffer = new byte[bufferSize];
                     int read;
                     while ((read = in.read(buffer)) != -1) {
@@ -390,13 +405,13 @@ public final class ResumableDownloader {
     }
 
     private void mergeParts(Path destination, long totalBytes) throws IOException {
-        try (java.nio.channels.FileChannel outChannel = java.nio.channels.FileChannel.open(destination, 
+        try (java.nio.channels.FileChannel outChannel = java.nio.channels.FileChannel.open(destination,
                 java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)) {
             outChannel.truncate(totalBytes);
             for (int i = 0; i < threads; i++) {
                 Path chunkFile = destination.resolveSibling(destination.getFileName() + ".part" + i);
                 if (!Files.exists(chunkFile)) continue;
-                
+
                 long offset = (long) i * ((totalBytes + threads - 1) / threads);
                 try (java.nio.channels.FileChannel inChannel = java.nio.channels.FileChannel.open(chunkFile, java.nio.file.StandardOpenOption.READ)) {
                     inChannel.transferTo(0, inChannel.size(), outChannel.position(offset));
@@ -541,22 +556,6 @@ public final class ResumableDownloader {
         Files.deleteIfExists(metaFile);
     }
 
-    private static void writePom(Path metaFile, String group, String artifact, String version, String extension) {
-        try {
-            String text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
-                    "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n" +
-                    "    <modelVersion>4.0.0</modelVersion>\n" +
-                    "    <groupId>" + group + "</groupId>\n" +
-                    "    <artifactId>" + artifact + "</artifactId>\n" +
-                    "    <version>" + version + "</version>\n" +
-                    "    <packaging>" + extension + "</packaging>\n" +
-                    "</project>";
-            Files.writeString(metaFile, text,
-                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-        } catch (IOException ignored) {
-        }
-    }
-
     public static final class Builder {
         private int threads = 1;
         private HttpClient client;
@@ -628,9 +627,13 @@ public final class ResumableDownloader {
         }
 
         public Builder verifyChecksum(String algorithm, String expectedHex) {
-            this.checksumAlgorithm = algorithm;
-            this.expectedChecksum = expectedHex;
+            this.checksumAlgorithm = blankToNull(algorithm);
+            this.expectedChecksum = blankToNull(expectedHex);
             return this;
+        }
+
+        public String blankToNull(String str) {
+            return (str == null || str.isBlank()) ? null : str;
         }
 
         public Builder progressListener(ProgressListener listener) {
@@ -693,5 +696,63 @@ public final class ResumableDownloader {
             long s = seconds % 60;
             return h > 0 ? String.format("%d:%02d:%02d", h, m, s) : String.format("%02d:%02d", m, s);
         }
+    }
+
+    @FunctionalInterface
+    public interface ProgressListener {
+        void onProgress(long bytesDownloaded, long totalBytes, double bytesPerSecond);
+
+        default void onRetry(int attempt, int maxRetries, long resumeOffset, Throwable cause) {
+        }
+
+        default void onComplete(Path destination) {
+        }
+
+        static ProgressListener noop() {
+            return (downloaded, total, speed) -> {
+            };
+        }
+
+        static ProgressListener console() {
+            return new ConsoleProgressListener();
+        }
+    }
+
+    private final int threads;
+    private final HttpClient client;
+    private final Map<String, String> headers;
+    private final int maxRetries;
+    private final Duration initialRetryDelay;
+    private final Duration maxRetryDelay;
+    private final Duration readStallTimeout;
+    private final int bufferSize;
+    private final String checksumAlgorithm;
+    private final String expectedChecksum;
+    private final ProgressListener progressListener;
+
+    private ResumableDownloader(Builder builder) {
+        this.threads = builder.threads;
+        this.client = builder.client != null
+                ? builder.client
+                : HttpClient.newBuilder()
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .connectTimeout(builder.connectTimeout)
+                .build();
+        this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(builder.headers));
+        this.maxRetries = builder.maxRetries;
+        this.initialRetryDelay = builder.initialRetryDelay;
+        this.maxRetryDelay = builder.maxRetryDelay;
+        this.readStallTimeout = builder.readStallTimeout;
+        this.bufferSize = builder.bufferSize;
+        this.checksumAlgorithm = builder.checksumAlgorithm;
+        this.expectedChecksum = builder.expectedChecksum;
+        this.progressListener = builder.progressListener;
+    }
+
+    public static Builder newBuilder() {
+        return new Builder();
+    }
+
+    private record PomMetadata(String group, String artifact, String version, byte[] content) {
     }
 }
