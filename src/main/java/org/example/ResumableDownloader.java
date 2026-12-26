@@ -32,6 +32,34 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class ResumableDownloader {
 
+    public static void main(String[] args) throws Exception {
+        if (System.getProperty("url") == null){
+            System.err.println("'url' is required parameter");
+            System.err.println("example: java -Durl='https://example.com/my-library-1.0.jar' ResumableDownloader.java");
+            return;
+        }
+        ResumableDownloader downloader = ResumableDownloader.newBuilder()
+                .bufferSize(Integer.parseInt(System.getProperty("buffer_size", String.valueOf(64 * 1024))))
+                .threads(Integer.parseInt(System.getProperty("threads", "1")))
+                .maxRetries(Integer.parseInt(System.getProperty("max_retries", "-10")))
+                .retryBackoff(
+                        Duration.parse(System.getProperty("initial_retry_delay", "PT1S")),
+                        Duration.parse(System.getProperty("max_retry_delay", "PT2S"))
+                )
+                .readStallTimeout(Duration.parse(System.getProperty("read_stall_timeout", "PT10S")))
+                .verifyChecksum(System.getProperty("checksum_algorithm", "SHA-256"), System.getProperty("checksum_expected_hex", ""))
+                .progressListener(ResumableDownloader.ProgressListener.console())
+                .build();
+
+        downloader.download(
+                System.getProperty("group", "com.jetbrains.intellij.idea"),
+                System.getProperty("artifact", "idea"),
+                System.getProperty("version", "2026.2.3"),
+                System.getProperty("extension", "jar"),
+                URI.create(System.getProperty("url", "https://cache-redirector.jetbrains.com/www.jetbrains.com/intellij-repository/releases/com/jetbrains/intellij/idea/idea/2026.2.3/idea-2026.2.3-sources.jar"))
+        );
+    }
+
     @FunctionalInterface
     public interface ProgressListener {
         void onProgress(long bytesDownloaded, long totalBytes, double bytesPerSecond);
@@ -353,7 +381,7 @@ public final class ResumableDownloader {
                 }
                 return;
             } catch (IOException e) {
-                if (++attempt > maxRetries) throw e;
+                if (maxRetries > 0 && ++attempt > maxRetries) throw e;
                 Thread.sleep(initialRetryDelay.toMillis() * attempt);
                 currentStart = Files.exists(chunkFile) ? Files.size(chunkFile) : start;
                 if (currentStart > end) return;
@@ -577,7 +605,6 @@ public final class ResumableDownloader {
         }
 
         public Builder maxRetries(int maxRetries) {
-            if (maxRetries < 0) throw new IllegalArgumentException("maxRetries must be >= 0");
             this.maxRetries = maxRetries;
             return this;
         }
@@ -601,8 +628,8 @@ public final class ResumableDownloader {
         }
 
         public Builder verifyChecksum(String algorithm, String expectedHex) {
-            this.checksumAlgorithm = Objects.requireNonNull(algorithm);
-            this.expectedChecksum = Objects.requireNonNull(expectedHex);
+            this.checksumAlgorithm = algorithm;
+            this.expectedChecksum = expectedHex;
             return this;
         }
 

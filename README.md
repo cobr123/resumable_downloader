@@ -1,14 +1,20 @@
 ### Пример использования
 ```sh 
-python gradle_cache.py \
-  --url https://example.com/my-library-1.0.jar \
-  --group com.example \
-  --artifact my-library \
-  --version 1.0
-  --extension jar
-  --classifier source
+java \
+  -Durl='https://example.com/my-library-1.0.jar' \
+  -Dthreads=4 \
+  -Dmax_retries=10 \
+  -Dchecksum_algorithm='SHA-256' \
+  -Dexpected_checksum=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 \
+   ResumableDownloader.java
 ```
-Результат:
+Обязательный параметр только *url*
+```sh 
+java \
+  -Durl='https://cache-redirector.jetbrains.com/www.jetbrains.com/intellij-repository/releases/com/jetbrains/intellij/idea/idea/2026.2.3/idea-2026.2.3-sources.jar' \
+   ResumableDownloader.java
+```
+Результат: group, artifact и version будут прочитаны из pom-файла
 ```
 ~/.gradle/manual-maven-repo/
 └── com/
